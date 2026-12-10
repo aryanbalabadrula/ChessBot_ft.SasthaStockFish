@@ -9,7 +9,10 @@ import chess
 # SECTION 0: SHARED CONSTANTS
 # =============================================================================
 
-PIECE_VALUES = {
+
+pawns = white_pawns
+
+while pawns:PIECE_VALUES = {
     chess.PAWN: 100,
     chess.KNIGHT: 320,
     chess.BISHOP: 330,
@@ -214,9 +217,6 @@ def passed_pawn_bonus(board: chess.Board) -> int:
     black_pawns = board.pieces(chess.PAWN, chess.BLACK).mask
 
     # White passed pawns.
-    pawns = white_pawns
-
-    while pawns:
 
         lsb = pawns & -pawns
         sq = lsb.bit_length() - 1
@@ -570,7 +570,6 @@ for ply in range(MAX_PLY+10):
     KILLERS[ply]=[None,None]
 # TODO: node counter, deadline, abort flag
 NODE_COUNTER=0
-ABORT = False
 DEADLINE=0
 # TODO: a custom exception class for timeout
 class SearchTimeout(Exception):
@@ -604,7 +603,7 @@ def negamax(board : chess.Board, depth, alpha, beta, ply):
    if (board.halfmove_clock >= 100 or board.ply()>=200 or board.is_repetition(2) or board.is_insufficient_material() ):return 0
 
    if(depth==0):
-      return side_eval(board)
+      return quiesce(board,alpha,beta,ply,True)
 
    scores=moves_scores(board,moves,None,ply)
 # TODO: push, recurse with negated score, pop; track best score
@@ -663,8 +662,8 @@ def score_move(board, move, tt_move, ply):
      
     if(board.is_capture(move)):
       return capture_score(board,move)
-    if (move == KILLERS[ply][0]):  return 90000
-    if (move == KILLERS[ply][1]): return 80000
+    if (ply <MAX_PLY and move == KILLERS[ply][0]):  return 90000
+    if (ply <MAX_PLY and move == KILLERS[ply][1]): return 80000
 
     if(board.turn==chess.WHITE):
         side_index=0
@@ -679,7 +678,7 @@ def moves_scores(board,moves,tt_move,ply):
     return scores
 
 def store_killer(move : chess.Move, ply):
-    if(move!=KILLERS[ply][0]):
+    if(ply<MAX_PLY and move!=KILLERS[ply][0]):
         KILLERS[ply][1]=KILLERS[ply][0]
         KILLERS[ply][0]=move
 
@@ -698,11 +697,64 @@ def reset():
 # TEST: print the fraction of cutoffs that happen on the first move
 
 # --- Step 6: Quiescence search ----------------------------------------------
-# def quiesce(board, alpha, beta, ply): ...
+#add quiet queen promotions if time permits
+def quiesce(board, alpha, beta, ply, root_call : bool):
 # TODO: stand-pat score, beta cutoff, alpha raise
 # TODO: loop over board.generate_legal_captures(), ordered by MVV-LVA
 # TODO: decide what to do when in check (stand-pat is invalid)
 # TODO: call it from negamax at depth 0 instead of side_eval
+   global NODE_COUNTER
+   if not root_call:
+    NODE_COUNTER+=1
+   check=board.is_check()
+   if check:
+    moves=list(board.legal_moves)
+    if not moves:
+        return -MATE_SCORE+ply
+
+    scores=moves_scores(board,moves,None,ply)
+
+    for i in range(len(moves)):
+      best=i
+      for j in range(i+1,len(moves)):
+          if(scores[j]>scores[best]):
+              best=j
+      moves[i],moves[best]=moves[best],moves[i]
+      scores[i],scores[best]=scores[best],scores[i]
+      move=moves[i]
+      board.push(move)
+      score = -quiesce(board,-beta,-alpha,ply+1,False)
+      board.pop()
+
+      if(score>=beta):
+          return beta
+      if(score>alpha): alpha=score
+    return alpha
+    
+   else:
+    standPat=side_eval(board)
+    if(standPat>=beta): return beta
+    if(standPat>alpha): alpha=standPat
+
+    moves=list(board.generate_legal_captures())
+    scores=moves_scores(board,moves,None,ply)
+
+    for i in range(len(moves)):
+      best=i
+      for j in range(i+1,len(moves)):
+          if(scores[j]>scores[best]):
+              best=j
+      moves[i],moves[best]=moves[best],moves[i]
+      scores[i],scores[best]=scores[best],scores[i]
+      move=moves[i]
+      board.push(move)
+      score = -quiesce(board,-beta,-alpha,ply+1,False)
+      board.pop()
+
+      if(score>=beta):
+          return beta
+      if(score>alpha): alpha=score
+    return alpha
 # TEST: does not blunder a queen on a defended pawn at depth 1
 
 # --- Step 7: Time control ---------------------------------------------------
