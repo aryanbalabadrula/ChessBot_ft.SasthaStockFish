@@ -10,9 +10,7 @@ import chess
 # =============================================================================
 
 
-pawns = white_pawns
-
-while pawns:PIECE_VALUES = {
+PIECE_VALUES = {
     chess.PAWN: 100,
     chess.KNIGHT: 320,
     chess.BISHOP: 330,
@@ -217,7 +215,9 @@ def passed_pawn_bonus(board: chess.Board) -> int:
     black_pawns = board.pieces(chess.PAWN, chess.BLACK).mask
 
     # White passed pawns.
+    pawns = white_pawns
 
+    while pawns:
         lsb = pawns & -pawns
         sq = lsb.bit_length() - 1
         pawns ^= lsb
