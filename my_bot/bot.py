@@ -1,239 +1,542 @@
-"""
-Chessbot League: your bot.
-
-The arena imports this file and calls get_move() every time it is your turn.
-Right now it plays a random legal move. Make it smarter!
-
-Rules of the interface:
-  * get_move(board, time_limit) must return a chess.Move from board.legal_moves.
-  * You have `time_limit` seconds (0.25 s in Round 1, 0.5 s in Round 2, 1 s in the finals).
-    Going over loses the game.
-  * Submit ONE file, bot.py (at most 100 KB), using python-chess, numpy and the
-    standard library. Only bot.py is used: no helper modules or data files.
-    Memory: 256 MB, so keep big caches (transposition tables) bounded.
-  * Global variables survive between moves of the same game, not between games.
-  * Use python-chess for the rules (board.legal_moves, board.push(), board.pop(),
-    board.is_game_over() ...). Never hard-code the rules of chess: later rounds
-    may change them.
-
-Docs: https://python-chess.readthedocs.io
-"""
 
 import random
 import time
 
 import chess
 
+
 # =============================================================================
 # SECTION 0: SHARED CONSTANTS
-# Both of you use these (evaluation for scoring, search for MVV-LVA ordering).
-# Change them only after agreeing with each other.
 # =============================================================================
 
-#PIECE_VALUES = {
-#   chess.PAWN: 100,
-#     chess.KNIGHT: 320,
-#    chess.BISHOP: 330,
-#    chess.ROOK: 500,
-#    chess.QUEEN: 900,
-#    chess.KING: 0,
-#}
+PIECE_VALUES = {
+    chess.PAWN: 100,
+    chess.KNIGHT: 320,
+    chess.BISHOP: 330,
+    chess.ROOK: 500,
+    chess.QUEEN: 900,
+    chess.KING: 0,
+}
 
 MATE_SCORE = 100000
 
-# =============================================================================
-# SECTION 1: EVALUATION  (owner: you)
-#
-# CONTRACT with search:
-#   evaluate(board) -> int
-#   * Centipawns (pawn = 100).
-#   * ALWAYS FROM WHITE'S POINT OF VIEW, whoever is to move:
-#       positive = good for White, negative = good for Black.
-#       (+200 means White is up two pawns, even when it is Black's turn.)
-#   * Search handles checkmate and stalemate, so evaluate() never has to.
-#   * Must return a plain int, and be as fast as possible.
-#
-# Evaluate never looks at board.turn. If search is negamax, SEARCH must flip
-# the sign at every leaf and in quiescence stand-pat:
-#       score = evaluate(board) if board.turn == chess.WHITE else -evaluate(board)
-#
-# Put your constants and tables (PSTs, bonuses, masks) in this section,
-# built once at import time, not inside evaluate().
-# =============================================================================
+PIECE_TYPES = [
+    chess.PAWN,
+    chess.KNIGHT,
+    chess.BISHOP,
+    chess.ROOK,
+    chess.QUEEN,
+    chess.KING
+]
 
-# --- Your constants and tables go here -------------------------------------
+MG_VALUE = [PIECE_VALUES[p] for p in PIECE_TYPES]
+EG_VALUE = [PIECE_VALUES[p] for p in PIECE_TYPES]
 
-# --- Constants --------------------------------------------------------------
-# Indexed by piece_type - 1: Pawn, Knight, Bishop, Rook, Queen, King
-MG_VALUE = [82, 337, 365, 477, 1025, 0]
-EG_VALUE = [94, 281, 297, 512, 936, 0]
-
-# Indexed by piece_type directly (index 0 unused). Max phase = 24.
+# Maximum phase = 24
 PHASE_WEIGHT = [0, 0, 1, 1, 2, 4, 0]
 
-# PeSTO tables, written a8..h1 (row 1 = rank 8).
+
+# =============================================================================
+# SECTION 1: PIECE-SQUARE TABLES
+# =============================================================================
+
+def positional_bonus(piece_type, file, rank, endgame=False):
+
+    center_distance = abs(file - 3.5) + abs(rank - 3.5)
+
+    if piece_type == chess.PAWN:
+        return rank * (12 if endgame else 10)
+
+    elif piece_type == chess.KNIGHT:
+        bonus = (7 - center_distance) * 5
+        return int(bonus * (0.7 if endgame else 1.0))
+
+    elif piece_type == chess.BISHOP:
+        bonus = (7 - center_distance) * 8
+        return int(bonus * (0.7 if endgame else 1.0))
+
+    elif piece_type == chess.KING:
+        if endgame:
+            return int((7 - center_distance) * 12)
+
+        return (7 - rank) * 5
+
+    return 0
+
+
+# Generate PSTs from White's perspective.
 MG_PST = [
-    [  # pawn
-          0,   0,   0,   0,   0,   0,  0,   0,
-         98, 134,  61,  95,  68, 126, 34, -11,
-         -6,   7,  26,  31,  65,  56, 25, -20,
-        -14,  13,   6,  21,  23,  12, 17, -23,
-        -27,  -2,  -5,  12,  17,   6, 10, -25,
-        -26,  -4,  -4, -10,   3,   3, 33, -12,
-        -35,  -1, -20, -23, -15,  24, 38, -22,
-          0,   0,   0,   0,   0,   0,  0,   0],
-    [  # knight
-        -167, -89, -34, -49,  61, -97, -15, -107,
-         -73, -41,  72,  36,  23,  62,   7,  -17,
-         -47,  60,  37,  65,  84, 129,  73,   44,
-          -9,  17,  19,  53,  37,  69,  18,   22,
-         -13,   4,  16,  13,  28,  19,  21,   -8,
-         -23,  -9,  12,  10,  19,  17,  25,  -16,
-         -29, -53, -12,  -3,  -1,  18, -14,  -19,
-        -105, -21, -58, -33, -17, -28, -19,  -23],
-    [  # bishop
-        -29,   4, -82, -37, -25, -42,   7,  -8,
-        -26,  16, -18, -13,  30,  59,  18, -47,
-        -16,  37,  43,  40,  35,  50,  37,  -2,
-         -4,   5,  19,  50,  37,  37,   7,  -2,
-         -6,  13,  13,  26,  34,  12,  10,   4,
-          0,  15,  15,  15,  14,  27,  18,  10,
-          4,  15,  16,   0,   7,  21,  33,   1,
-        -33,  -3, -14, -21, -13, -12, -39, -21],
-    [  # rook
-         32,  42,  32,  51, 63,  9,  31,  43,
-         27,  32,  58,  62, 80, 67,  26,  44,
-         -5,  19,  26,  36, 17, 45,  61,  16,
-        -24, -11,   7,  26, 24, 35,  -8, -20,
-        -36, -26, -12,  -1,  9, -7,   6, -23,
-        -45, -25, -16, -17,  3,  0,  -5, -33,
-        -44, -16, -20,  -9, -1, 11,  -6, -71,
-        -19, -13,   1,  17, 16,  7, -37, -26],
-    [  # queen
-        -28,   0,  29,  12,  59,  44,  43,  45,
-        -24, -39,  -5,   1, -16,  57,  28,  54,
-        -13, -17,   7,   8,  29,  56,  47,  57,
-        -27, -27, -16, -16,  -1,  17,  -2,   1,
-         -9, -26,  -9, -10,  -2,  -4,   3,  -3,
-        -14,   2, -11,  -2,  -5,   2,  14,   5,
-        -35,  -8,  11,   2,   8,  15,  -3,   1,
-         -1, -18,  -9,  10, -15, -25, -31, -50],
-    [  # king
-        -65,  23,  16, -15, -56, -34,   2,  13,
-         29,  -1, -20,  -7,  -8,  -4, -38, -29,
-         -9,  24,   2, -16, -20,   6,  22, -22,
-        -17, -20, -12, -27, -30, -25, -14, -36,
-        -49,  -1, -27, -39, -46, -44, -33, -51,
-        -14, -14, -22, -46, -44, -30, -15, -27,
-          1,   7,  -8, -64, -43, -16,   9,   8,
-        -15,  36,  12, -54,   8, -28,  24,  14],
+    [
+        positional_bonus(
+            piece,
+            chess.square_file(sq),
+            chess.square_rank(sq),
+            False
+        )
+        for sq in range(64)
+    ]
+    for piece in PIECE_TYPES
 ]
 
 EG_PST = [
-    [  # pawn
-          0,   0,   0,   0,   0,   0,   0,   0,
-        178, 173, 158, 134, 147, 132, 165, 187,
-         94, 100,  85,  67,  56,  53,  82,  84,
-         32,  24,  13,   5,  -2,   4,  17,  17,
-         13,   9,  -3,  -7,  -7,  -8,   3,  -1,
-          4,   7,  -6,   1,   0,  -5,  -1,  -8,
-         13,   8,   8,  10,  13,   0,   2,  -7,
-          0,   0,   0,   0,   0,   0,   0,   0],
-    [  # knight
-        -58, -38, -13, -28, -31, -27, -63, -99,
-        -25,  -8, -25,  -2,  -9, -25, -24, -52,
-        -24, -20,  10,   9,  -1,  -9, -19, -41,
-        -17,   3,  22,  22,  22,  11,   8, -18,
-        -18,  -6,  16,  25,  16,  17,   4, -18,
-        -23,  -3,  -1,  15,  10,  -3, -20, -22,
-        -42, -20, -10,  -5,  -2, -20, -23, -44,
-        -29, -51, -23, -15, -22, -18, -50, -64],
-    [  # bishop
-        -14, -21, -11,  -8, -7,  -9, -17, -24,
-         -8,  -4,   7, -12, -3, -13,  -4, -14,
-          2,  -8,   0,  -1, -2,   6,   0,   4,
-         -3,   9,  12,   9, 14,  10,   3,   2,
-         -6,   3,  13,  19,  7,  10,  -3,  -9,
-        -12,  -3,   8,  10, 13,   3,  -7, -15,
-        -14, -18,  -7,  -1,  4,  -9, -15, -27,
-        -23,  -9, -23,  -5, -9, -16,  -5, -17],
-    [  # rook
-         13, 10, 18, 15, 12,  12,   8,   5,
-         11, 13, 13, 11, -3,   3,   8,   3,
-          7,  7,  7,  5,  4,  -3,  -5,  -3,
-          4,  3, 13,  1,  2,   1,  -1,   2,
-          3,  5,  8,  4, -5,  -6,  -8, -11,
-         -4,  0, -5, -1, -7, -12,  -8, -16,
-         -6, -6,  0,  2, -9,  -9, -11,  -3,
-         -9,  2,  3, -1, -5, -13,   4, -20],
-    [  # queen
-         -9,  22,  22,  27,  27,  19,  10,  20,
-        -17,  20,  32,  41,  58,  25,  30,   0,
-        -20,   6,   9,  49,  47,  35,  19,   9,
-          3,  22,  24,  45,  57,  40,  57,  36,
-        -18,  28,  19,  47,  31,  34,  39,  23,
-        -16, -27,  15,   6,   9,  17,  10,   5,
-        -22, -23, -30, -16, -16, -23, -36, -32,
-        -33, -28, -22, -43,  -5, -32, -20, -41],
-    [  # king
-        -74, -35, -18, -18, -11,  15,   4, -17,
-        -12,  17,  14,  17,  17,  38,  23,  11,
-         10,  17,  23,  15,  20,  45,  44,  13,
-         -8,  22,  24,  27,  26,  33,  26,   3,
-        -18,  -4,  21,  24,  27,  23,   9, -11,
-        -19,  -3,  11,  21,  23,  16,   7,  -9,
-        -27, -11,   4,  13,  14,   4,  -5, -17,
-        -53, -34, -21, -11, -28, -14, -24, -43],
+    [
+        positional_bonus(
+            piece,
+            chess.square_file(sq),
+            chess.square_rank(sq),
+            True
+        )
+        for sq in range(64)
+    ]
+    for piece in PIECE_TYPES
 ]
 
-# --- Precompute once at import: value + PST, with the sign baked in ----------
-# MG_TABLE[(color, piece_type)][square]  (python-chess square, a1 = 0)
-# White pieces are positive, Black pieces negative, so evaluate() only adds.
-MG_TABLE = {}
-EG_TABLE = {}
 
+# Build signed tables once at import time.
 def _build_tables():
-    for pt in range(1, 7):                      # PAWN..KING
-        i = pt - 1
+
+    mg_table = {}
+    eg_table = {}
+
+    for i, piece in enumerate(PIECE_TYPES):
+
         for color in (chess.WHITE, chess.BLACK):
+
             sign = 1 if color == chess.WHITE else -1
-            mg = [0] * 64
-            eg = [0] * 64
+
+            mg_values = []
+            eg_values = []
+
             for sq in range(64):
-                t = (sq ^ 56) if color == chess.WHITE else sq   # orientation fix
-                mg[sq] = sign * (MG_VALUE[i] + MG_PST[i][t])
-                eg[sq] = sign * (EG_VALUE[i] + EG_PST[i][t])
-            MG_TABLE[(color, pt)] = mg
-            EG_TABLE[(color, pt)] = eg
 
-_build_tables()
+                oriented_sq = sq if color == chess.WHITE else sq ^ 56
+
+                mg_values.append(
+                    sign * (MG_VALUE[i] + MG_PST[i][oriented_sq])
+                )
+
+                eg_values.append(
+                    sign * (EG_VALUE[i] + EG_PST[i][oriented_sq])
+                )
+
+            mg_table[(color, piece)] = mg_values
+            eg_table[(color, piece)] = eg_values
+
+    return mg_table, eg_table
 
 
+MG_TABLE, EG_TABLE = _build_tables()
 
-# --- Your helper functions go here (game_phase, mop-up, etc.) ---------------
+
+# =============================================================================
+# SECTION 2: PRECOMPUTED PAWN MASKS
+# =============================================================================
+
+# PASSED_PAWN_MASK[color][square]:
+# All squares ahead of the pawn on its own file and adjacent files.
+#
+# A pawn is passed if there are no enemy pawns in this mask.
+
+PASSED_PAWN_MASK = {
+    chess.WHITE: [0] * 64,
+    chess.BLACK: [0] * 64
+}
+
+# ADJACENT_FILE_MASK[square]:
+# All squares on the files immediately to the left and right.
+#
+# A pawn is isolated if no friendly pawn exists in this mask.
+
+ADJACENT_FILE_MASK = [0] * 64
 
 
+def _build_pawn_masks():
+
+    for sq in range(64):
+
+        file = chess.square_file(sq)
+        rank = chess.square_rank(sq)
+
+        # Adjacent-file mask for isolated pawn detection.
+        adjacent_mask = 0
+
+        for adjacent_file in (file - 1, file + 1):
+
+            if 0 <= adjacent_file < 8:
+                adjacent_mask |= chess.BB_FILES[adjacent_file]
+
+        ADJACENT_FILE_MASK[sq] = adjacent_mask
+
+        # Passed-pawn masks for both colors.
+        for color in (chess.WHITE, chess.BLACK):
+
+            passed_mask = 0
+
+            for target_file in range(max(0, file - 1),
+                                     min(7, file + 1) + 1):
+
+                if color == chess.WHITE:
+                    target_ranks = range(rank + 1, 8)
+                else:
+                    target_ranks = range(rank - 1, -1, -1)
+
+                for target_rank in target_ranks:
+                    target_sq = chess.square(target_file, target_rank)
+                    passed_mask |= chess.BB_SQUARES[target_sq]
+
+            PASSED_PAWN_MASK[color][sq] = passed_mask
+
+
+_build_pawn_masks()
+
+# King square + all eight adjacent squares.
+# Precomputed once instead of constructing SquareSets during evaluation.
+
+KING_ZONE_MASK = [
+    chess.BB_SQUARES[sq] | chess.BB_KING_ATTACKS[sq]
+    for sq in range(64)
+]
+# =============================================================================
+# SECTION 3: PAWN EVALUATION
+# =============================================================================
+
+PASSED_PAWN_BONUS = [0, 0, 5, 10, 20, 35, 60, 0]
+
+ISOLATED_PAWN_PENALTY = 12
+DOUBLED_PAWN_PENALTY = 12
+
+
+def passed_pawn_bonus(board: chess.Board) -> int:
+
+    score = 0
+
+    white_pawns = board.pieces(chess.PAWN, chess.WHITE).mask
+    black_pawns = board.pieces(chess.PAWN, chess.BLACK).mask
+
+    # White passed pawns.
+    pawns = white_pawns
+
+    while pawns:
+
+        lsb = pawns & -pawns
+        sq = lsb.bit_length() - 1
+        pawns ^= lsb
+
+        # No enemy pawn ahead on the same or adjacent files.
+        if (black_pawns & PASSED_PAWN_MASK[chess.WHITE][sq]) == 0:
+
+            rank = chess.square_rank(sq)
+            score += PASSED_PAWN_BONUS[rank]
+
+    # Black passed pawns.
+    pawns = black_pawns
+
+    while pawns:
+
+        lsb = pawns & -pawns
+        sq = lsb.bit_length() - 1
+        pawns ^= lsb
+
+        if (white_pawns & PASSED_PAWN_MASK[chess.BLACK][sq]) == 0:
+
+            advancement = 7 - chess.square_rank(sq)
+            score -= PASSED_PAWN_BONUS[advancement]
+
+    return score
+
+
+def isolated_pawn_penalty(board: chess.Board) -> int:
+
+    score = 0
+
+    white_pawns = board.pieces(chess.PAWN, chess.WHITE).mask
+    black_pawns = board.pieces(chess.PAWN, chess.BLACK).mask
+
+    # White isolated pawns.
+    pawns = white_pawns
+
+    while pawns:
+
+        lsb = pawns & -pawns
+        sq = lsb.bit_length() - 1
+        pawns ^= lsb
+
+        if (white_pawns & ADJACENT_FILE_MASK[sq]) == 0:
+            score -= ISOLATED_PAWN_PENALTY
+
+    # Black isolated pawns.
+    pawns = black_pawns
+
+    while pawns:
+
+        lsb = pawns & -pawns
+        sq = lsb.bit_length() - 1
+        pawns ^= lsb
+
+        if (black_pawns & ADJACENT_FILE_MASK[sq]) == 0:
+            score += ISOLATED_PAWN_PENALTY
+
+    return score
+
+
+def doubled_pawn_penalty(board: chess.Board) -> int:
+
+    score = 0
+
+    white_pawns = board.pieces(chess.PAWN, chess.WHITE).mask
+    black_pawns = board.pieces(chess.PAWN, chess.BLACK).mask
+
+    for file in range(8):
+
+        file_mask = chess.BB_FILES[file]
+
+        white_count = (white_pawns & file_mask).bit_count()
+        black_count = (black_pawns & file_mask).bit_count()
+
+        # Penalise every pawn beyond the first on a file.
+        if white_count > 1:
+            score -= (white_count - 1) * DOUBLED_PAWN_PENALTY
+
+        if black_count > 1:
+            score += (black_count - 1) * DOUBLED_PAWN_PENALTY
+
+    return score
+
+
+# =============================================================================
+# SECTION 4: KING SAFETY
+# =============================================================================
+
+PAWN_SHIELD_BONUS = 10
+
+SEMI_OPEN_FILE_PENALTY = 12
+OPEN_FILE_PENALTY = 20
+
+KING_ATTACK_WEIGHT = {
+    chess.PAWN: 1,
+    chess.KNIGHT: 2,
+    chess.BISHOP: 2,
+    chess.ROOK: 3,
+    chess.QUEEN: 5,
+    chess.KING: 1,
+}
+
+KING_ATTACK_PENALTY = 8
+MAX_KING_ATTACK_PENALTY = 100
+
+
+def king_safety_for_color(board: chess.Board, color: chess.Color) -> int:
+
+    king_sq = board.king(color)
+
+    if king_sq is None:
+        return 0
+
+    enemy_color = not color
+
+    king_file = chess.square_file(king_sq)
+    king_rank = chess.square_rank(king_sq)
+
+    own_pawns = board.pieces(chess.PAWN, color).mask
+    enemy_pawns = board.pieces(chess.PAWN, enemy_color).mask
+
+    score = 0
+
+    # ---------------------------------------------------------
+    # 1. Pawn shield
+    # ---------------------------------------------------------
+
+    shield_rank = king_rank + 1 if color == chess.WHITE else king_rank - 1
+
+    if 0 <= shield_rank < 8:
+
+        for file in range(max(0, king_file - 1),
+                          min(7, king_file + 1) + 1):
+
+            shield_sq = chess.square(file, shield_rank)
+
+            if own_pawns & chess.BB_SQUARES[shield_sq]:
+                score += PAWN_SHIELD_BONUS
+
+    # ---------------------------------------------------------
+    # 2. Open and semi-open files near the king
+    # ---------------------------------------------------------
+
+    for file in range(max(0, king_file - 1),
+                      min(7, king_file + 1) + 1):
+
+        file_mask = chess.BB_FILES[file]
+
+        has_own_pawn = bool(own_pawns & file_mask)
+        has_enemy_pawn = bool(enemy_pawns & file_mask)
+
+        if not has_own_pawn:
+
+            score -= SEMI_OPEN_FILE_PENALTY
+
+            if not has_enemy_pawn:
+                score -= (OPEN_FILE_PENALTY - SEMI_OPEN_FILE_PENALTY)
+
+    # ---------------------------------------------------------
+    # 3. Enemy pieces inside the king zone
+    # ---------------------------------------------------------
+    # This is a cheap approximation of attack pressure.
+    # It counts enemy pieces near the king, not actual attackers.
+
+    zone = KING_ZONE_MASK[king_sq]
+
+    attack_pressure = 0
+
+    for piece_type, weight in KING_ATTACK_WEIGHT.items():
+
+        enemy_pieces = board.pieces(piece_type, enemy_color).mask
+
+        count = (enemy_pieces & zone).bit_count()
+
+        attack_pressure += count * weight
+
+    attack_penalty = min(
+        attack_pressure * KING_ATTACK_PENALTY,
+        MAX_KING_ATTACK_PENALTY
+    )
+
+    score -= attack_penalty
+
+    return score
+
+BISHOP_PAIR_BONUS = 40
+
+
+def bishop_pair_bonus(board: chess.Board) -> int:
+
+    score = 0
+
+    white_bishops = len(board.pieces(chess.BISHOP, chess.WHITE))
+    black_bishops = len(board.pieces(chess.BISHOP, chess.BLACK))
+
+    if white_bishops >= 2:
+        score += BISHOP_PAIR_BONUS
+
+    if black_bishops >= 2:
+        score -= BISHOP_PAIR_BONUS
+
+    return score
+
+def king_safety_bonus(board: chess.Board, mg_phase: int) -> int:
+
+    # King safety matters much less in the endgame.
+    # Avoid all its calculations when the phase is very low.
+
+    if mg_phase < 8:
+        return 0
+
+    white_safety = king_safety_for_color(board, chess.WHITE)
+    black_safety = king_safety_for_color(board, chess.BLACK)
+
+    phase_factor = mg_phase / 24
+
+    return int((white_safety - black_safety) * phase_factor)
+
+# =============================================================================
+# SECTION 5: MOP-UP BONUS
+# =============================================================================
+
+def mop_up_bonus(board: chess.Board, phase: int, material: int) -> int:
+
+    advantage = abs(material)
+
+    # Start activating after a 400-point material advantage.
+    if advantage <= 400:
+        return 0
+
+    winning_color = chess.WHITE if material > 0 else chess.BLACK
+    losing_color = not winning_color
+
+    winning_king = board.king(winning_color)
+    losing_king = board.king(losing_color)
+
+    if winning_king is None or losing_king is None:
+        return 0
+
+    center_squares = [
+        chess.D4, chess.E4,
+        chess.D5, chess.E5
+    ]
+
+    edge_distance = max(
+        chess.square_distance(losing_king, sq)
+        for sq in center_squares
+    )
+
+    king_distance = chess.square_distance(
+        winning_king, losing_king
+    )
+
+    edge_bonus = edge_distance * 10
+    king_bonus = (14 - king_distance) * 5
+
+    bonus = edge_bonus + king_bonus
+
+    # Fade in as the position enters the endgame.
+    endgame_factor = (24 - min(phase, 24)) / 24
+    bonus = int(bonus * endgame_factor)
+
+    # Gradually activate between 400 and 700 material advantage.
+    material_factor = min(1.0, (advantage - 400) / 300)
+    bonus = int(bonus * material_factor)
+
+    return bonus if winning_color == chess.WHITE else -bonus
+
+
+# =============================================================================
+# SECTION 6: EVALUATION FUNCTION
+# =============================================================================
 
 def evaluate(board: chess.Board) -> int:
-    # TODO (Step 1): material only, using PIECE_VALUES.
-    #score = 0
-    #for piece in board.piece_map().values():
-    #    value = PIECE_VALUES[piece.piece_type]
-    #  score += value if piece.color == chess.WHITE else -value  
-    # TODO (Step 2): add piece-square tables. + # TODO (Step 4): taper between midgame and endgame.
+
     mg = 0
     eg = 0
     phase = 0
+    material = 0
+
+    # One board scan for material, PSTs and phase.
     for sq, piece in board.piece_map().items():
+
         key = (piece.color, piece.piece_type)
-        mg += MG_TABLE[key][sq]                
-        eg += EG_TABLE[key][sq]                
+
+        mg += MG_TABLE[key][sq]
+        eg += EG_TABLE[key][sq]
+
         phase += PHASE_WEIGHT[piece.piece_type]
-    mg_phase = min(phase, 24)                  
+
+        value = PIECE_VALUES[piece.piece_type]
+
+        if piece.color == chess.WHITE:
+            material += value
+        else:
+            material -= value
+
+    mg_phase = min(phase, 24)
     eg_phase = 24 - mg_phase
-    return (mg * mg_phase + eg * eg_phase) // 24
-    # TODO (Step 5): mop-up endgame term.
-    # TODO (Step 6): bishop pair, passed pawns.
+
+    score = int(
+        (mg * mg_phase + eg * eg_phase) / 24
+    )
+
+    # Mop-up bonus.
+    score += mop_up_bonus(board, phase, material)
+
+    # Bishop pair.
+    score += bishop_pair_bonus(board)
+
+    # Pawn structure.
+    score += passed_pawn_bonus(board)
+    score += isolated_pawn_penalty(board)
+    score += doubled_pawn_penalty(board)
+
+    # King safety.
+    score += king_safety_bonus(board, mg_phase)
+
     return score
 
 # =============================================================================
@@ -448,14 +751,5 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
 
     moves = list(board.legal_moves)
 
-    # TODO: replace this with your own evaluation + search.
-    # Tip: always keep a "best move so far", and return it if time runs out:
-    #
-    #     best = moves[0]
-    #     for move in moves:
-    #         if time.perf_counter() > deadline:
-    #             break
-    #         ... score the move, update best ...
-    #     return best
-
+    # Search implementation will be added here.
     return random.choice(moves)
