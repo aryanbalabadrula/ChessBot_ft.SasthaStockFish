@@ -1,4 +1,3 @@
-
 import random
 import time
 
@@ -304,6 +303,134 @@ def doubled_pawn_penalty(board: chess.Board) -> int:
 
 
 # =============================================================================
+# SECTION 3B: MOBILITY, ROOK ACTIVITY AND PASSED-PAWN ACTIVITY
+# =============================================================================
+
+# Initial values: tune these through self-play rather than assuming they are
+# optimal. Mobility is approximate (pseudo-legal attack squares), which keeps
+# evaluation relatively cheap.
+
+MOBILITY_WEIGHT = {
+    chess.KNIGHT: 4,
+    chess.BISHOP: 4,
+    chess.ROOK: 2,
+    chess.QUEEN: 1,
+}
+
+ROOK_OPEN_FILE_BONUS = 20
+ROOK_SEMI_OPEN_FILE_BONUS = 10
+ROOK_SEVENTH_RANK_BONUS = 20
+
+PASSED_PAWN_BLOCKADE_PENALTY = 15
+PASSED_PAWN_KING_DISTANCE_WEIGHT = 3
+PASSED_PAWN_KING_DISTANCE_LIMIT = 12
+
+
+def mobility_bonus(board: chess.Board) -> int:
+    """Reward pieces for the number of squares they can potentially reach.
+
+    This counts attacked squares excluding friendly-occupied squares. It is
+    intentionally pseudo-legal: pinned pieces may receive some extra credit.
+    Avoiding per-piece legal-move generation keeps this feature inexpensive.
+    """
+    score = 0
+
+    for color in (chess.WHITE, chess.BLACK):
+        sign = 1 if color == chess.WHITE else -1
+        own_occupied = board.occupied_co[color]
+
+        for piece_type, weight in MOBILITY_WEIGHT.items():
+            for sq in board.pieces(piece_type, color):
+                attacks = board.attacks_mask(sq)
+                mobility = (attacks & ~own_occupied).bit_count()
+                score += sign * mobility * weight
+
+    return score
+
+
+def rook_activity_bonus(board: chess.Board) -> int:
+    """Reward rooks on open/semi-open files and on the seventh rank."""
+    score = 0
+
+    for color in (chess.WHITE, chess.BLACK):
+        sign = 1 if color == chess.WHITE else -1
+        own_pawns = board.pieces(chess.PAWN, color).mask
+        enemy_pawns = board.pieces(chess.PAWN, not color).mask
+
+        for sq in board.pieces(chess.ROOK, color):
+            file_mask = chess.BB_FILES[chess.square_file(sq)]
+            own_on_file = own_pawns & file_mask
+            enemy_on_file = enemy_pawns & file_mask
+
+            if not own_on_file and not enemy_on_file:
+                score += sign * ROOK_OPEN_FILE_BONUS
+            elif not own_on_file:
+                score += sign * ROOK_SEMI_OPEN_FILE_BONUS
+
+            rank = chess.square_rank(sq)
+            if ((color == chess.WHITE and rank == 6) or
+                    (color == chess.BLACK and rank == 1)):
+                score += sign * ROOK_SEVENTH_RANK_BONUS
+
+    return score
+
+
+def passed_pawn_activity_bonus(board: chess.Board) -> int:
+    """Refine passed-pawn value using blockade and king proximity.
+
+    The existing passed_pawn_bonus() already rewards advancement. This adds
+    a modest penalty for a pawn blocked immediately ahead and a bounded bonus
+    when its own king is closer to the promotion square than the enemy king.
+    """
+    score = 0
+
+    for color in (chess.WHITE, chess.BLACK):
+        sign = 1 if color == chess.WHITE else -1
+        own_pawns = board.pieces(chess.PAWN, color).mask
+        enemy_pawns = board.pieces(chess.PAWN, not color).mask
+
+        own_king = board.king(color)
+        enemy_king = board.king(not color)
+        if own_king is None or enemy_king is None:
+            continue
+
+        pawns = own_pawns
+        while pawns:
+            lsb = pawns & -pawns
+            sq = lsb.bit_length() - 1
+            pawns ^= lsb
+
+            # Only passed pawns receive these additional terms.
+            if enemy_pawns & PASSED_PAWN_MASK[color][sq]:
+                continue
+
+            file_idx = chess.square_file(sq)
+            rank = chess.square_rank(sq)
+            front_rank = rank + 1 if color == chess.WHITE else rank - 1
+
+            # A piece immediately in front makes the passer harder to advance.
+            if 0 <= front_rank < 8:
+                front_sq = chess.square(file_idx, front_rank)
+                if board.piece_at(front_sq) is not None:
+                    score -= sign * PASSED_PAWN_BLOCKADE_PENALTY
+
+            promotion_rank = 7 if color == chess.WHITE else 0
+            promotion_sq = chess.square(file_idx, promotion_rank)
+            own_distance = chess.square_distance(own_king, promotion_sq)
+            enemy_distance = chess.square_distance(enemy_king, promotion_sq)
+
+            king_advantage = enemy_distance - own_distance
+            king_bonus = max(
+                -PASSED_PAWN_KING_DISTANCE_LIMIT,
+                min(PASSED_PAWN_KING_DISTANCE_LIMIT, king_advantage)
+            ) * PASSED_PAWN_KING_DISTANCE_WEIGHT
+
+            score += sign * king_bonus
+
+    return score
+
+
+# =============================================================================
 # SECTION 4: KING SAFETY
 # =============================================================================
 
@@ -533,6 +660,11 @@ def evaluate(board: chess.Board) -> int:
     score += passed_pawn_bonus(board)
     score += isolated_pawn_penalty(board)
     score += doubled_pawn_penalty(board)
+    score += passed_pawn_activity_bonus(board)
+
+    # Piece activity.
+    score += mobility_bonus(board)
+    score += rook_activity_bonus(board)
 
     # King safety.
     score += king_safety_bonus(board, mg_phase)
@@ -542,14 +674,312 @@ def evaluate(board: chess.Board) -> int:
 
 # =============================================================================
 # SECTION 7: SEARCH
+#
+# CONTRACT with evaluation:
+#   evaluate(board) is ALWAYS White-positive (see Section 6).
+#   Search is negamax, so every leaf and every quiescence stand-pat uses
+#   side_score(), which flips the sign when Black is to move.
+#   Every score inside search means "good for the side to move = positive".
+#
+# Search handles: checkmate, stalemate, draws, timeouts.
+# Chess960 castling is delegated entirely to python-chess: moves come from
+# board.legal_moves, and board.push()/pop() apply and undo castling correctly.
+# No standard starting-square assumptions are made here. Every push() has a pop(); after a
+# timeout, search_root() and get_move() pop back to the starting position.
 # =============================================================================
 
-def get_move(board: chess.Board, time_limit: float) -> chess.Move:
+# --- Constants and globals ---------------------------------------------------
+MAX_PLY = 64
+INF = 1000000
+SAFETY = 0.6            # fraction of time_limit the search may use
+TIME_CHECK_MASK = 63    # look at the clock every 64 nodes
+DEBUG = False           # True prints depth / score / nodes / best move
 
-    start = time.perf_counter()
-    deadline = start + time_limit * 0.8
+# Transposition table: not implemented yet (see TODO at the bottom).
+TT_MAX_SIZE = 200000
+TT = {}
+
+# Killer moves (indexed by ply) and history heuristic (side, from, to).
+KILLERS = {}
+HISTORY = [0] * (2 * 64 * 64)
+for _ply in range(MAX_PLY + 10):
+    KILLERS[_ply] = [None, None]
+
+NODE_COUNTER = 0
+DEADLINE = 0.0
+ROOT_BEST = None        # best move found so far (used as a fallback)
+
+
+class SearchTimeout(Exception):
+    pass
+
+
+# --- Leaf score helper -------------------------------------------------------
+def side_score(board: chess.Board) -> int:
+    # evaluate() is White-positive; negamax needs side-to-move-positive.
+    flip = -1
+    if board.turn == chess.WHITE:
+        flip = 1
+    return evaluate(board) * flip
+
+
+# --- Move ordering -----------------------------------------------------------
+def capture_score(board, move):
+    # MVV-LVA: most valuable victim first, least valuable attacker first.
+    if board.piece_type_at(move.to_square) is None:
+        # en passant: the victim is a pawn and the target square is empty
+        return 100000 + 10 * PIECE_VALUES[chess.PAWN] - PIECE_VALUES[chess.PAWN]
+    return (100000
+            + 10 * PIECE_VALUES[board.piece_type_at(move.to_square)]
+            - PIECE_VALUES[board.piece_type_at(move.from_square)])
+
+
+def score_move(board, move, tt_move, ply):
+    if move == tt_move:
+        return 1000000
+    if move.promotion:
+        if move.promotion != chess.QUEEN:
+            return -1
+        score = 109000
+        if board.is_capture(move):
+            score += 10 * PIECE_VALUES[board.piece_type_at(move.to_square)]
+        return score
+
+    if board.is_capture(move):
+        return capture_score(board, move)
+    if ply < MAX_PLY and move == KILLERS[ply][0]:
+        return 90000
+    if ply < MAX_PLY and move == KILLERS[ply][1]:
+        return 80000
+
+    if board.turn == chess.WHITE:
+        side_index = 0
+    else:
+        side_index = 1
+    return HISTORY[side_index * 64 * 64 + move.from_square * 64 + move.to_square]
+
+
+def moves_scores(board, moves, tt_move, ply):
+    scores = []
+    for i in range(len(moves)):
+        scores.append(score_move(board, moves[i], tt_move, ply))
+    return scores
+
+
+def store_killer(move: chess.Move, ply):
+    if ply < MAX_PLY and move != KILLERS[ply][0]:
+        KILLERS[ply][1] = KILLERS[ply][0]
+        KILLERS[ply][0] = move
+
+
+def reset():
+    # Called once at the start of every get_move().
+    global KILLERS
+    global HISTORY
+    global NODE_COUNTER
+    NODE_COUNTER = 0
+    KILLERS = {ply: [None, None] for ply in range(MAX_PLY + 10)}
+    HISTORY = [entry // 2 for entry in HISTORY]
+
+
+# --- Quiescence search -------------------------------------------------------
+def quiesce(board, alpha, beta, ply, root_call: bool):
+    global NODE_COUNTER
+    if not root_call:
+        NODE_COUNTER += 1
+        if (NODE_COUNTER & TIME_CHECK_MASK) == 0 and time.perf_counter() > DEADLINE:
+            raise SearchTimeout
+
+    if board.is_check():
+        # Stand-pat is not allowed when in check: try every evasion.
+        moves = list(board.legal_moves)
+        if not moves:
+            return -MATE_SCORE + ply
+
+        scores = moves_scores(board, moves, None, ply)
+
+        for i in range(len(moves)):
+            best = i
+            for j in range(i + 1, len(moves)):
+                if scores[j] > scores[best]:
+                    best = j
+            moves[i], moves[best] = moves[best], moves[i]
+            scores[i], scores[best] = scores[best], scores[i]
+            move = moves[i]
+            board.push(move)
+            score = -quiesce(board, -beta, -alpha, ply + 1, False)
+            board.pop()
+
+            if score >= beta:
+                return beta
+            if score > alpha:
+                alpha = score
+        return alpha
+
+    else:
+        stand_pat = side_score(board)
+        if stand_pat >= beta:
+            return beta
+        if stand_pat > alpha:
+            alpha = stand_pat
+
+        moves = list(board.generate_legal_captures())
+        scores = moves_scores(board, moves, None, ply)
+
+        for i in range(len(moves)):
+            best = i
+            for j in range(i + 1, len(moves)):
+                if scores[j] > scores[best]:
+                    best = j
+            moves[i], moves[best] = moves[best], moves[i]
+            scores[i], scores[best] = scores[best], scores[i]
+            move = moves[i]
+            board.push(move)
+            score = -quiesce(board, -beta, -alpha, ply + 1, False)
+            board.pop()
+
+            if score >= beta:
+                return beta
+            if score > alpha:
+                alpha = score
+        return alpha
+
+
+# --- Negamax with alpha-beta (fail-hard) -------------------------------------
+def negamax(board, depth, alpha, beta, ply):
+    global NODE_COUNTER
+    NODE_COUNTER += 1
+    if (NODE_COUNTER & TIME_CHECK_MASK) == 0 and time.perf_counter() > DEADLINE:
+        raise SearchTimeout
+
+    # Draws: 50-move rule, 200 plies, insufficient material, repetition.
+    # Treating the first repetition as a draw makes the bot avoid repeating
+    # when it is ahead and welcome it when it is behind.
+    if (board.halfmove_clock >= 100 or board.ply() >= 200
+            or board.is_insufficient_material() or board.is_repetition(2)):
+        return 0
+
+    if depth <= 0:
+        return quiesce(board, alpha, beta, ply, True)
 
     moves = list(board.legal_moves)
+    if not moves:
+        if board.is_check():
+            return -MATE_SCORE + ply
+        return 0
 
-    # Search implementation will be added here.
-    return random.choice(moves)
+    scores = moves_scores(board, moves, None, ply)
+
+    for i in range(len(moves)):
+        best = i
+        for j in range(i + 1, len(moves)):
+            if scores[j] > scores[best]:
+                best = j
+        moves[i], moves[best] = moves[best], moves[i]
+        scores[i], scores[best] = scores[best], scores[i]
+        move = moves[i]
+        board.push(move)
+        score = -negamax(board, depth - 1, -beta, -alpha, ply + 1)
+        board.pop()
+
+        if score >= beta:
+            if not board.is_capture(move):
+                store_killer(move, ply)
+                if board.turn == chess.WHITE:
+                    side_index = 0
+                else:
+                    side_index = 1
+                idx = side_index * 64 * 64 + move.from_square * 64 + move.to_square
+                # keep history below the killer scores
+                HISTORY[idx] = min(HISTORY[idx] + depth * depth, 79000)
+            return beta
+        if score > alpha:
+            alpha = score
+    return alpha
+
+
+# --- Iterative deepening driver ----------------------------------------------
+def search_root(board, moves):
+    global ROOT_BEST
+    prev_best = ROOT_BEST
+    best_move = ROOT_BEST
+
+    for depth in range(1, MAX_PLY):
+        # Previous best move first, then the usual move ordering.
+        scores = moves_scores(board, moves, prev_best, 0)
+        order = sorted(range(len(moves)), key=lambda k: -scores[k])
+        ordered = [moves[k] for k in order]
+
+        alpha, beta = -INF, INF
+        iter_best, iter_score = None, -INF
+        timed_out = False
+        base = len(board.move_stack)
+
+        try:
+            for move in ordered:
+                board.push(move)
+                score = -negamax(board, depth - 1, -beta, -alpha, 1)
+                board.pop()
+                if iter_best is None or score > iter_score:
+                    iter_best, iter_score = move, score
+                if score > alpha:
+                    alpha = score
+        except SearchTimeout:
+            timed_out = True
+            while len(board.move_stack) > base:   # undo unfinished pushes
+                board.pop()
+
+        # Accept the result even if the iteration was cut short: the previous
+        # best move is searched first, so a later move only replaces it when
+        # it really scored higher.
+        if iter_best is not None:
+            best_move = iter_best
+            ROOT_BEST = best_move
+            prev_best = best_move
+
+        if DEBUG:
+            print("depth", depth, "score", iter_score, "nodes", NODE_COUNTER,
+                  "best", best_move, "(timeout)" if timed_out else "")
+
+        if timed_out:
+            break
+        if iter_score >= MATE_SCORE - MAX_PLY - 10:   # forced mate found
+            break
+
+    return best_move
+
+
+# --- TODO (next steps) -------------------------------------------------------
+# TODO: transposition table (exact / lower / upper bounds, mate-score ply
+#       adjustment, size cap for the 256 MB limit)
+# TODO: check extensions, delta pruning, late move reductions (test each one)
+
+
+# --- Entry point called by the arena -----------------------------------------
+def get_move(board: chess.Board, time_limit: float) -> chess.Move:
+    global DEADLINE, ROOT_BEST
+    start = time.perf_counter()
+    DEADLINE = start + time_limit * SAFETY
+
+    moves = list(board.legal_moves)
+    if not moves:
+        return chess.Move.null()
+    if len(moves) == 1:
+        return moves[0]
+
+    reset()
+    # Fallback: the best-ordered move, in case anything goes wrong.
+    ROOT_BEST = max(moves, key=lambda m: score_move(board, m, None, 0))
+    base = len(board.move_stack)
+
+    try:
+        move = search_root(board, moves)
+    except Exception:
+        move = ROOT_BEST
+    finally:
+        while len(board.move_stack) > base:       # leave the board untouched
+            board.pop()
+
+    if move not in moves:
+        move = moves[0]
+    return move
