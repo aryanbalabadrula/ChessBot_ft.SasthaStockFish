@@ -571,6 +571,7 @@ for ply in range(MAX_PLY+10):
 # TODO: node counter, deadline, abort flag
 NODE_COUNTER=0
 DEADLINE=0
+MAX_DEPTH=64
 # TODO: a custom exception class for timeout
 class SearchTimeout(Exception):
     pass
@@ -590,7 +591,8 @@ def negamax(board : chess.Board, depth, alpha, beta, ply):
 # TODO: depth 0 -> side_eval
    global NODE_COUNTER
    NODE_COUNTER+=1
-
+   if (NODE_COUNTER & 63) == 0 and time.perf_counter() > DEADLINE:
+      raise SearchTimeout
 # TODO: list(board.legal_moves); no moves -> mate score (adjusted by ply) if
 #       board.is_check(), else 0 (stalemate)
    moves=list(board.legal_moves)
@@ -600,7 +602,7 @@ def negamax(board : chess.Board, depth, alpha, beta, ply):
       else:
          return 0
 
-   if (board.halfmove_clock >= 100 or board.ply()>=200 or board.is_repetition(2) or board.is_insufficient_material() ):return 0
+   if (board.halfmove_clock >= 100 or board.ply()>=200 or (board.halfmove_clock >= 4 and board.is_repetition(2)) or board.is_insufficient_material() ):return 0
 
    if(depth==0):
       return quiesce(board,alpha,beta,ply,True)
@@ -706,6 +708,8 @@ def quiesce(board, alpha, beta, ply, root_call : bool):
    global NODE_COUNTER
    if not root_call:
     NODE_COUNTER+=1
+    if (NODE_COUNTER & 63) == 0 and time.perf_counter() > DEADLINE:
+      raise SearchTimeout
    check=board.is_check()
    if check:
     moves=list(board.legal_moves)
@@ -764,13 +768,61 @@ def quiesce(board, alpha, beta, ply, root_call : bool):
 # TEST: never exceeds time_limit, even in positions with huge branching
 
 # --- Step 8: Iterative deepening driver -------------------------------------
-# def search_root(board, time_limit): ...
+def search_root(board, time_limit):
 # TODO: fallback move set before any searching
 # TODO: only one legal move -> return it immediately
 # TODO: loop depth 1, 2, 3...; keep the best move from the last COMPLETED depth
 # TODO: order root moves using the previous iteration's best move
 # TODO: stop on timeout, on a found forced mate, or when the next depth won't fit
 # TODO: print depth, score, nodes, best move for debugging
+    moves = list(board.legal_moves)
+    if len(moves) == 1: return moves[0]
+    moves=sorted(moves,reverse=True,key=lambda move:score_move(board,move,None,0))
+    best_move  = moves[0]              # fallback, always legal
+    best_score = 0
+    prev_best  = None                  # for root ordering
+    start_len  = len(board.move_stack)
+    start_time = time.perf_counter()
+    try:# your depth loop / root search
+     for depth in range(1,MAX_DEPTH+1):
+        if prev_best!=  None:
+            for i in range(len(moves)):
+                if(moves[i]==prev_best):
+                    moves[0],moves[i]=moves[i],moves[0]
+                    break
+
+        iter_best  = None
+        iter_score = -INF
+        alpha = -INF
+        beta  = +INF
+
+        for move in moves:
+            board.push(move)
+            score=-negamax(board,depth-1,-beta,-alpha,1)
+            board.pop()
+
+            if(score>iter_score):
+                iter_best=move
+                iter_score=score
+
+            if(score>alpha):
+                alpha=score
+
+        best_move  = iter_best              # only line that changes best_move
+        best_score = iter_score
+        prev_best  = iter_best
+        #print(depth, best_score, NODE_COUNTER, best_move)
+
+        if(abs(best_score)>MATE_SCORE-MAX_PLY):break
+        if(time.perf_counter()-start_time>0.4*(DEADLINE-start_time)):break
+    except SearchTimeout:
+      pass                     # keep the best move from the last COMPLETED depth
+    finally:
+      while len(board.move_stack) > start_len:
+        board.pop()
+    if best_move not in board.legal_moves:      # last-line safety
+        best_move = moves[0]
+    return best_move
 
 # --- Step 9: Transposition table --------------------------------------------
 # TODO: pick a key (board._transposition_key() vs chess.polyglot.zobrist_hash)
@@ -800,8 +852,10 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     global DEADLINE
     start = time.perf_counter()
     DEADLINE = start + time_limit * 0.6 # keep a safety margin
-
-    moves = list(board.legal_moves)
-
+    reset()
+    moves=list(board.legal_moves)
     # Search implementation will be added here.
-    return random.choice(moves)
+    try:
+      return search_root(board,time_limit)
+    except Exception:
+      return moves[0]
