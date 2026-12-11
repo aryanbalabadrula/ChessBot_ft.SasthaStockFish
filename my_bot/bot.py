@@ -8,6 +8,7 @@ import chess
 # SECTION 0: SHARED CONSTANTS
 # =============================================================================
 
+
 PIECE_VALUES = {
     chess.PAWN: 100,
     chess.KNIGHT: 320,
@@ -216,7 +217,6 @@ def passed_pawn_bonus(board: chess.Board) -> int:
     pawns = white_pawns
 
     while pawns:
-
         lsb = pawns & -pawns
         sq = lsb.bit_length() - 1
         pawns ^= lsb
@@ -671,7 +671,21 @@ def evaluate(board: chess.Board) -> int:
 
     return score
 
+# =============================================================================
+# SECTION 2: SEARCH  (owner: you)
+#
+# CONTRACT with evaluation:
+#   evaluate(board) is ALWAYS White-positive (see Section 1).
+#   Search is negamax, so every leaf and every quiescence stand-pat must use:
+#       score = evaluate(board) if board.turn == chess.WHITE else -evaluate(board)
+#   Every score inside search is "good for the side to move = positive".
+#
+# Search handles: checkmate, stalemate, draws, timeouts.
+# Rules: take moves ONLY from board.legal_moves. Every push() needs a pop(),
+# including on cutoffs and timeouts.
+# =============================================================================
 
+<<<<<<< HEAD
 # =============================================================================
 # SECTION 7: SEARCH
 #
@@ -983,3 +997,363 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     if move not in moves:
         move = moves[0]
     return move
+=======
+# --- Step 0: Constants and globals ------------------------------------------
+# TODO: INF and a MATE score (see note below), MAX_PLY
+MAX_PLY =64
+INF=1000000
+# TODO: ordering values per piece type (can reuse MG_VALUE or your own list)
+# TODO: TT dict, TT size cap
+TT_MAX_SIZE=200000
+TT={}
+
+# TODO: killers (indexed by ply), history (indexed by side/from/to)
+KILLERS={}
+HISTORY=[0]*(2*64*64)
+
+for ply in range(MAX_PLY+10):
+    KILLERS[ply]=[None,None]
+# TODO: node counter, deadline, abort flag
+NODE_COUNTER=0
+DEADLINE=0
+MAX_DEPTH=64
+# TODO: a custom exception class for timeout
+class SearchTimeout(Exception):
+    pass
+
+EXACT=0
+LOWER=1
+UPPER=2
+
+# --- Step 1: Leaf score helper ----------------------------------------------
+def side_eval(board : chess.Board): 
+# TODO: wrap evaluate() with the sign flip from the contract above
+  flip=-1
+  if board.turn == chess.WHITE:
+      flip=1
+  return evaluate(board)*flip
+
+
+# --- Step 2: Plain negamax, fixed depth -------------------------------------
+def negamax(board : chess.Board, depth, alpha, beta, ply):
+# TODO: depth 0 -> side_eval
+   global NODE_COUNTER
+   NODE_COUNTER+=1
+   if (NODE_COUNTER & 63) == 0 and time.perf_counter() > DEADLINE:
+      raise SearchTimeout
+# TODO: list(board.legal_moves); no moves -> mate score (adjusted by ply) if
+#       board.is_check(), else 0 (stalemate)
+   moves=list(board.legal_moves)
+   if not moves:
+      if board.is_check():
+         return -MATE_SCORE+ply
+      else:
+         return 0
+
+   if (board.halfmove_clock >= 100 or board.ply()>=200 or (board.halfmove_clock >= 4 and board.is_repetition(2)) or board.is_insufficient_material() ):return 0
+
+   if(depth==0):
+      return quiesce(board,alpha,beta,ply,True)
+
+   alpha_og=alpha
+   tt_key=board._transposition_key()
+   tt_move=None
+   entry=TT.get(tt_key)
+
+   if entry is not None:
+       e_depth,e_score,e_bound,e_move=entry
+       tt_move=e_move
+
+       if e_depth >= depth:
+        e_score = from_tt_score(e_score, ply)     # mate-distance fix
+
+        if e_bound == EXACT:
+            if e_score >= beta:  return beta      # fail-hard clamp
+            if e_score <= alpha: return alpha
+            return e_score
+        if e_bound == LOWER and e_score >= beta:
+            return beta
+        if e_bound == UPPER and e_score <= alpha:
+            return alpha
+
+
+   scores=moves_scores(board,moves,tt_move,ply)
+   best_move=None
+# TODO: push, recurse with negated score, pop; track best score
+   for i in range(len(moves)):
+      best=i
+      for j in range(i+1,len(moves)):
+          if(scores[j]>scores[best]):
+              best=j
+      moves[i],moves[best]=moves[best],moves[i]
+      scores[i],scores[best]=scores[best],scores[i]
+      move=moves[i]
+      board.push(move)
+      score = -negamax(board,depth-1,-beta,-alpha,ply+1)
+      board.pop()
+
+      if(score>=beta):
+          if(not board.is_capture(move)):
+              store_killer(move,ply)
+              if(board.turn==chess.WHITE):
+                      side_index=0
+              else:
+                      side_index=1
+              HISTORY[side_index*64*64+move.from_square*64+move.to_square]+=depth*depth
+          tt_store(tt_key, depth, beta, LOWER, move, ply)
+          return beta
+      if(score>alpha):
+          alpha=score
+          best_move=move
+
+
+   if alpha > alpha_og:
+    tt_store(tt_key, depth, alpha, EXACT, best_move, ply)
+   else:
+    tt_store(tt_key, depth, alpha_og, UPPER, None, ply)
+   return alpha
+# TEST: finds mate in 1, never returns an illegal move
+
+# --- Step 3: Alpha-beta -----------------------------------------------------
+# TODO: add alpha, beta parameters; negate and swap them in the recursive call
+# TODO: cutoff when alpha >= beta
+# TODO: choose fail-hard or fail-soft and stay consistent
+# TEST: same best move as Step 2 at the same depth, fewer nodes
+
+# --- Step 4: Draw detection -------------------------------------------------
+# TODO: repetition, insufficient material, 50-move rule, using cheap checks
+# TODO: decide where in negamax they go (after the no-moves check? before?)
+# TEST: bot avoids repeating when winning and welcomes it when losing
+
+# --- Step 5: Move ordering --------------------------------------------------
+def capture_score(board,move):
+     if(board.piece_type_at(move.to_square)==None):
+        return 100000+10*PIECE_VALUES[chess.PAWN]-PIECE_VALUES[chess.PAWN]
+     else:
+        return 100000+10*PIECE_VALUES[board.piece_type_at(move.to_square)]-PIECE_VALUES[board.piece_type_at(move.from_square)]
+     
+def score_move(board, move, tt_move, ply):
+    if(move==tt_move):return 1000000      
+    if(move.promotion):
+        if move.promotion != chess.QUEEN:
+          return -1
+        score = 109000
+        if board.is_capture(move):
+            score += 10 * PIECE_VALUES[board.piece_type_at(move.to_square)]
+        return score
+     
+    if(board.is_capture(move)):
+      return capture_score(board,move)
+    if (ply <MAX_PLY and move == KILLERS[ply][0]):  return 90000
+    if (ply <MAX_PLY and move == KILLERS[ply][1]): return 80000
+
+    if(board.turn==chess.WHITE):
+        side_index=0
+    else:
+        side_index=1
+    return HISTORY[side_index*64*64+move.from_square*64+move.to_square]
+
+def moves_scores(board,moves,tt_move,ply):
+    scores=[]
+    for i in range(len(moves)):
+        scores.append(score_move(board,moves[i],tt_move,ply))
+    return scores
+
+def store_killer(move : chess.Move, ply):
+    if(ply<MAX_PLY and move!=KILLERS[ply][0]):
+        KILLERS[ply][1]=KILLERS[ply][0]
+        KILLERS[ply][0]=move
+
+def reset():
+    global KILLERS
+    global HISTORY
+    global NODE_COUNTER
+    NODE_COUNTER=0
+    KILLERS={ply:[None,None] for ply in range(MAX_PLY+10)}
+    HISTORY=[entry//2 for entry in HISTORY]
+
+# TODO: score each move in tiers: TT move > captures (MVV-LVA) > killers > history
+# TODO: handle en passant (victim square is empty) and promotions
+# TODO: pick the best remaining move lazily instead of fully sorting
+# TODO: on a quiet-move cutoff, update killers and history
+# TEST: print the fraction of cutoffs that happen on the first move
+
+# --- Step 6: Quiescence search ----------------------------------------------
+#add quiet queen promotions if time permits
+def quiesce(board, alpha, beta, ply, root_call : bool):
+# TODO: stand-pat score, beta cutoff, alpha raise
+# TODO: loop over board.generate_legal_captures(), ordered by MVV-LVA
+# TODO: decide what to do when in check (stand-pat is invalid)
+# TODO: call it from negamax at depth 0 instead of side_eval
+   global NODE_COUNTER
+   if not root_call:
+    NODE_COUNTER+=1
+    if (NODE_COUNTER & 63) == 0 and time.perf_counter() > DEADLINE:
+      raise SearchTimeout
+   check=board.is_check()
+   if check:
+    moves=list(board.legal_moves)
+    if not moves:
+        return -MATE_SCORE+ply
+
+    scores=moves_scores(board,moves,None,ply)
+
+    for i in range(len(moves)):
+      best=i
+      for j in range(i+1,len(moves)):
+          if(scores[j]>scores[best]):
+              best=j
+      moves[i],moves[best]=moves[best],moves[i]
+      scores[i],scores[best]=scores[best],scores[i]
+      move=moves[i]
+      board.push(move)
+      score = -quiesce(board,-beta,-alpha,ply+1,False)
+      board.pop()
+
+      if(score>=beta):
+          return beta
+      if(score>alpha): alpha=score
+    return alpha
+    
+   else:
+    standPat=side_eval(board)
+    if(standPat>=beta): return beta
+    if(standPat>alpha): alpha=standPat
+
+    moves=list(board.generate_legal_captures())
+    scores=moves_scores(board,moves,None,ply)
+
+    for i in range(len(moves)):
+      best=i
+      for j in range(i+1,len(moves)):
+          if(scores[j]>scores[best]):
+              best=j
+      moves[i],moves[best]=moves[best],moves[i]
+      scores[i],scores[best]=scores[best],scores[i]
+      move=moves[i]
+      board.push(move)
+      score = -quiesce(board,-beta,-alpha,ply+1,False)
+      board.pop()
+
+      if(score>=beta):
+          return beta
+      if(score>alpha): alpha=score
+    return alpha
+# TEST: does not blunder a queen on a defended pawn at depth 1
+
+# --- Step 7: Time control ---------------------------------------------------
+# TODO: count nodes; check the clock every N nodes
+# TODO: on timeout, raise your exception and unwind safely
+# TODO: make sure the board is back to its starting state afterwards
+# TEST: never exceeds time_limit, even in positions with huge branching
+
+# --- Step 8: Iterative deepening driver -------------------------------------
+def search_root(board, time_limit):
+# TODO: fallback move set before any searching
+# TODO: only one legal move -> return it immediately
+# TODO: loop depth 1, 2, 3...; keep the best move from the last COMPLETED depth
+# TODO: order root moves using the previous iteration's best move
+# TODO: stop on timeout, on a found forced mate, or when the next depth won't fit
+# TODO: print depth, score, nodes, best move for debugging
+    moves = list(board.legal_moves)
+    if len(moves) == 1: return moves[0]
+    moves=sorted(moves,reverse=True,key=lambda move:score_move(board,move,None,0))
+    best_move  = moves[0]              # fallback, always legal
+    best_score = 0
+    prev_best  = None                  # for root ordering
+    start_len  = len(board.move_stack)
+    start_time = time.perf_counter()
+    try:# your depth loop / root search
+     for depth in range(1,MAX_DEPTH+1):
+        if prev_best!=  None:
+            for i in range(len(moves)):
+                if(moves[i]==prev_best):
+                    moves[0],moves[i]=moves[i],moves[0]
+                    break
+
+        iter_best  = None
+        iter_score = -INF
+        alpha = -INF
+        beta  = +INF
+
+        for move in moves:
+            board.push(move)
+            score=-negamax(board,depth-1,-beta,-alpha,1)
+            board.pop()
+
+            if(score>iter_score):
+                iter_best=move
+                iter_score=score
+
+            if(score>alpha):
+                alpha=score
+
+        best_move  = iter_best              # only line that changes best_move
+        best_score = iter_score
+        prev_best  = iter_best
+        #print(depth, best_score, NODE_COUNTER, best_move)
+
+        if(abs(best_score)>MATE_SCORE-MAX_PLY):break
+        if(time.perf_counter()-start_time>0.4*(DEADLINE-start_time)):break
+    except SearchTimeout:
+      pass                     # keep the best move from the last COMPLETED depth
+    finally:
+      while len(board.move_stack) > start_len:
+        board.pop()
+    if best_move not in board.legal_moves:      # last-line safety
+        best_move = moves[0]
+    return best_move
+
+# --- Step 9: Transposition table --------------------------------------------
+# TODO: pick a key (board._transposition_key() vs chess.polyglot.zobrist_hash)
+#       and benchmark both for speed
+# TODO: entry fields: depth, score, bound type (EXACT/LOWER/UPPER), best move
+# TODO: probe at node entry: use the score only if depth is enough AND the bound
+#       proves a cutoff for the current window; always grab the move for ordering
+# TODO: save the original alpha before the loop to classify the bound on store
+# TODO: store mate scores relative to the node (ply adjustment) on store and probe
+# TODO: replacement policy and size cap (256 MB limit!)
+# TODO: check the stored move is in legal moves before using it
+# TODO: don't return TT scores at the root
+# TEST: same best move at fixed depth with and without the TT
+
+#helpers
+def tt_store(key, depth, score, bound, move, ply):
+    global TT
+    if(len(TT)>TT_MAX_SIZE): TT.clear()
+    TT[key]=(depth,to_tt_score(score,ply),bound,move)
+
+def to_tt_score(score,ply):
+    if(score > MATE_SCORE-MAX_PLY) : return score + ply
+    if(score < -(MATE_SCORE-MAX_PLY)) : return score - ply
+    return score
+
+def from_tt_score(score,ply):
+    if(score > MATE_SCORE-MAX_PLY) : return score - ply
+    if(score < -(MATE_SCORE-MAX_PLY)) : return score + ply
+    return score
+
+
+# --- Step 10: Hook into get_move (do this last) ------------------------------
+# TODO: in get_move, replace the random.choice with a call to your root driver
+# TODO: wrap it so any exception still returns the fallback legal move
+# TODO: tune the safety margin (0.8 of time_limit may be too much or too little
+#       once Python overhead is measured)
+
+# --- Later / optional --------------------------------------------------------
+# TODO: aspiration windows
+# TODO: check extensions, delta pruning, SEE for bad captures
+# TODO: null-move pruning and LMR (risky if the finals change the rules)
+
+def get_move(board: chess.Board, time_limit: float) -> chess.Move:
+    global DEADLINE
+    start = time.perf_counter()
+    DEADLINE = start + time_limit * 0.6 # keep a safety margin
+    reset()
+    moves=list(board.legal_moves)
+    # Search implementation will be added here.
+    try:
+      return search_root(board,time_limit)
+    except Exception:
+      return moves[0]
+>>>>>>> search_dev
