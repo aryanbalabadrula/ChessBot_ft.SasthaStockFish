@@ -576,6 +576,9 @@ MAX_DEPTH=64
 class SearchTimeout(Exception):
     pass
 
+EXACT=0
+LOWER=1
+UPPER=2
 
 # --- Step 1: Leaf score helper ----------------------------------------------
 def side_eval(board : chess.Board): 
@@ -607,7 +610,30 @@ def negamax(board : chess.Board, depth, alpha, beta, ply):
    if(depth==0):
       return quiesce(board,alpha,beta,ply,True)
 
-   scores=moves_scores(board,moves,None,ply)
+   alpha_og=alpha
+   tt_key=board._transposition_key()
+   tt_move=None
+   entry=TT.get(tt_key)
+
+   if entry is not None:
+       e_depth,e_score,e_bound,e_move=entry
+       tt_move=e_move
+
+       if e_depth >= depth:
+        e_score = from_tt_score(e_score, ply)     # mate-distance fix
+
+        if e_bound == EXACT:
+            if e_score >= beta:  return beta      # fail-hard clamp
+            if e_score <= alpha: return alpha
+            return e_score
+        if e_bound == LOWER and e_score >= beta:
+            return beta
+        if e_bound == UPPER and e_score <= alpha:
+            return alpha
+
+
+   scores=moves_scores(board,moves,tt_move,ply)
+   best_move=None
 # TODO: push, recurse with negated score, pop; track best score
    for i in range(len(moves)):
       best=i
@@ -629,8 +655,17 @@ def negamax(board : chess.Board, depth, alpha, beta, ply):
               else:
                       side_index=1
               HISTORY[side_index*64*64+move.from_square*64+move.to_square]+=depth*depth
+          tt_store(tt_key, depth, beta, LOWER, move, ply)
           return beta
-      if(score>alpha): alpha=score
+      if(score>alpha):
+          alpha=score
+          best_move=move
+
+
+   if alpha > alpha_og:
+    tt_store(tt_key, depth, alpha, EXACT, best_move, ply)
+   else:
+    tt_store(tt_key, depth, alpha_og, UPPER, None, ply)
    return alpha
 # TEST: finds mate in 1, never returns an illegal move
 
@@ -836,6 +871,23 @@ def search_root(board, time_limit):
 # TODO: check the stored move is in legal moves before using it
 # TODO: don't return TT scores at the root
 # TEST: same best move at fixed depth with and without the TT
+
+#helpers
+def tt_store(key, depth, score, bound, move, ply):
+    global TT
+    if(len(TT)>TT_MAX_SIZE): TT.clear()
+    TT[key]=(depth,to_tt_score(score,ply),bound,move)
+
+def to_tt_score(score,ply):
+    if(score > MATE_SCORE-MAX_PLY) : return score + ply
+    if(score < -(MATE_SCORE-MAX_PLY)) : return score - ply
+    return score
+
+def from_tt_score(score,ply):
+    if(score > MATE_SCORE-MAX_PLY) : return score - ply
+    if(score < -(MATE_SCORE-MAX_PLY)) : return score + ply
+    return score
+
 
 # --- Step 10: Hook into get_move (do this last) ------------------------------
 # TODO: in get_move, replace the random.choice with a call to your root driver
