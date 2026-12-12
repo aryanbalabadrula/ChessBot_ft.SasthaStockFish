@@ -1,6 +1,6 @@
-# Team name: <Sastha Stockfish>
+# Team name: Sastha Stockfish
 
-**Members:** <B.Avanith (25B1013)>, <Aryan Balabadrula (25B1098)>
+**Members:** B.Avanith (25B1013), Aryan Balabadrula (25B1098)
 
 ## Our approach
 <!-- 5 to 10 lines: how your bot evaluates positions, how it searches, how it manages time. -->
