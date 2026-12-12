@@ -11,7 +11,7 @@
 - **Evaluation:** material plus piece-square tables, blended between middlegame and endgame by game phase.
 - **Pawns and pieces:** passed, isolated and doubled pawn terms (cached), piece mobility, rook open-file and seventh-rank bonuses, and a bishop-pair bonus.
 - **King and endgame:** king safety (pawn shield, open files, enemy pieces in the king zone) and a mop-up bonus for converting won endgames.
-- **Time management:** a deadline of 80% of the time limit with a safety reserve, and the best move from the last completed depth is always kept.
+- **Time management:** a deadline of 85% of the time limit with a safety reserve, and the best move from the last completed depth is always kept.
 
 ## AI tools used
 
